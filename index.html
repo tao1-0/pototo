@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <title>Brotato: Primal Dread</title>
+  <style>
+    * { box-sizing: border-box; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #000;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+
+    #game-frame {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      z-index: 0;
+    }
+
+    .save-panel {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 2147483647;
+      width: min(340px, calc(100vw - 24px));
+      overflow: hidden;
+      color: #e2e2e2;
+      background: rgba(15, 17, 30, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px;
+      box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .save-panel.collapsed { width: auto; min-width: 180px; }
+
+    .save-panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px 8px;
+      background: rgba(255, 255, 255, 0.03);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      cursor: grab;
+      user-select: none;
+    }
+
+    .save-panel-header:active { cursor: grabbing; }
+    .save-panel-title {
+      color: rgba(255, 255, 255, 0.75);
+      font-size: 0.7rem;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+    }
+
+    .save-panel-btn,
+    .save-panel-action {
+      color: #f2f7ff;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .save-panel-btn {
+      min-width: 32px;
+      height: 28px;
+      padding: 5px 8px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 9px;
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .save-panel-body { padding: 12px; }
+    .save-panel.collapsed .save-panel-body { display: none; }
+    .save-panel-status { min-height: 2.2em; margin-bottom: 10px; font-size: 0.7rem; line-height: 1.45; }
+    .save-panel-row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    .save-panel-action {
+      flex: 1 1 120px;
+      padding: 10px 12px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .save-panel-primary {
+      border-color: rgba(105, 240, 174, 0.3);
+      background: rgba(105, 240, 174, 0.12);
+    }
+
+    .save-panel-secondary {
+      border-color: rgba(79, 195, 247, 0.3);
+      background: rgba(79, 195, 247, 0.12);
+    }
+
+    @media (max-width: 520px) {
+      .save-panel { right: 10px; bottom: 10px; width: min(290px, calc(100vw - 20px)); }
+    }
+  </style>
+</head>
+<body>
+  <iframe id="game-frame" src="brotato-primal-dread.html" title="Brotato: Primal Dread"></iframe>
+
+  <section id="save-panel" class="save-panel" aria-live="polite">
+    <header id="save-panel-header" class="save-panel-header">
+      <span class="save-panel-title">Save Data</span>
+      <button id="save-panel-minimize" class="save-panel-btn" type="button" aria-label="Minimize save panel">—</button>
+    </header>
+    <div class="save-panel-body">
+      <div id="save-panel-status" class="save-panel-status">Waiting for the game to load.</div>
+      <div class="save-panel-row">
+        <button id="save-export-btn" class="save-panel-action save-panel-primary" type="button">Export Save</button>
+        <button id="save-import-btn" class="save-panel-action save-panel-secondary" type="button">Import Save</button>
+      </div>
+    </div>
+  </section>
+  <input id="save-import-file" type="file" accept=".json,application/json" hidden>
+
+  <script>
+    const gameFrame = document.getElementById('game-frame');
+    const saveStatus = document.getElementById('save-panel-status');
+    const importInput = document.getElementById('save-import-file');
+
+    function setSaveStatus(message, isError = false) {
+      saveStatus.textContent = message;
+      saveStatus.style.color = isError ? '#ffb3b3' : '#dfeefd';
+    }
+
+    function getGameFS() {
+      try {
+        const gameWindow = gameFrame.contentWindow;
+        const runtime = gameWindow && gameWindow.engine && gameWindow.engine.rtenv;
+        const FS = runtime && runtime.FS;
+        if (FS && ['readdir', 'readFile', 'writeFile', 'lookupPath', 'mkdirTree'].every(name => typeof FS[name] === 'function')) {
+          return { gameWindow, runtime, FS };
+        }
+      } catch (error) {
+        console.error('[Brotato save access]', error);
+      }
+      return null;
+    }
+
+    async function waitForGameFS() {
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        const game = getGameFS();
+        if (game) return game;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      throw new Error('The game is not ready yet. Please wait for it to finish loading.');
+    }
+
+    function normalizePath(path) {
+      return String(path || '').replace(/\\/g, '/').replace(/\/+/g, '/');
+    }
+
+    function bytesToBase64(bytes) {
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+      }
+      return btoa(binary);
+    }
+
+    function base64ToBytes(value) {
+      const binary = atob(value);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    }
+
+    async function syncFS(FS, populate) {
+      if (typeof FS.syncfs !== 'function') {
+        throw new Error('The game save storage is unavailable in this browser.');
+      }
+      await new Promise((resolve, reject) => {
+        FS.syncfs(populate, error => error ? reject(error) : resolve());
+      });
+    }
+
+    async function collectUserfsFiles(FS) {
+      const files = [];
+      const stack = ['/userfs'];
+      const visited = new Set();
+      while (stack.length) {
+        const current = stack.pop();
+        if (visited.has(current)) continue;
+        visited.add(current);
+
+        let entries;
+        try {
+          entries = FS.readdir(current);
+        } catch (error) {
+          if (current === '/userfs') return files;
+          throw error;
+        }
+
+        for (const name of entries) {
+          if (name === '.' || name === '..') continue;
+          const path = normalizePath(`${current}/${name}`);
+          const node = FS.lookupPath(path).node;
+          if ((node.mode & 16384) === 16384) {
+            stack.push(path);
+          } else {
+            const raw = FS.readFile(path);
+            let bytes;
+            if (raw instanceof Uint8Array) {
+              bytes = raw;
+            } else if (ArrayBuffer.isView(raw)) {
+              bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+            } else if (raw instanceof ArrayBuffer) {
+              bytes = new Uint8Array(raw);
+            } else if (typeof raw === 'string') {
+              bytes = new TextEncoder().encode(raw);
+            } else {
+              throw new Error(`Unable to read save file: ${path}`);
+            }
+            files.push({ path, data: bytesToBase64(bytes) });
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      return files;
+    }
+
+    function isSafeUserfsPath(path) {
+      const parts = normalizePath(path).split('/');
+      return parts[0] === '' && parts[1] === 'userfs' &&
+        parts.length > 2 && parts.slice(2).every(part => part && part !== '.' && part !== '..');
+    }
+
+    function clearUserfsFiles(FS) {
+      const directories = [];
+      const stack = ['/userfs'];
+      while (stack.length) {
+        const current = stack.pop();
+        let entries;
+        try {
+          entries = FS.readdir(current);
+        } catch (error) {
+          if (current === '/userfs') continue;
+          throw error;
+        }
+        for (const name of entries) {
+          if (name === '.' || name === '..') continue;
+          const path = normalizePath(`${current}/${name}`);
+          const node = FS.lookupPath(path).node;
+          if ((node.mode & 16384) === 16384) {
+            directories.push(path);
+            stack.push(path);
+          } else {
+            FS.unlink(path);
+          }
+        }
+      }
+      for (let i = directories.length - 1; i >= 0; i--) FS.rmdir(directories[i]);
+    }
+
+    function createSaveFilename(date = new Date()) {
+      const pad = (value, length = 2) => String(value).padStart(length, '0');
+      return `brotato-save-${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}.json`;
+    }
+
+    async function exportSaveData() {
+      try {
+        setSaveStatus('Preparing your browser save data...');
+        const { FS } = await waitForGameFS();
+        const payload = {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          app: 'brotato-web',
+          files: await collectUserfsFiles(FS)
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = createSaveFilename();
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setSaveStatus(`Exported ${payload.files.length} saved file(s).`);
+      } catch (error) {
+        console.error('[Brotato save export]', error);
+        setSaveStatus(error.message || 'Unable to export save data.', true);
+      }
+    }
+
+    async function importSaveData(file) {
+      try {
+        setSaveStatus('Reading save file...');
+        const payload = JSON.parse(await file.text());
+        if (!payload || payload.version !== 1 || !Array.isArray(payload.files)) {
+          throw new Error('This is not a valid Brotato save file.');
+        }
+
+        const files = payload.files.map(entry => {
+          const rawPath = normalizePath(entry && entry.path);
+          const path = rawPath.startsWith('/userfs')
+            ? rawPath
+            : `/userfs${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`;
+          if (!isSafeUserfsPath(path) || typeof entry.data !== 'string') {
+            throw new Error('This save file contains an invalid entry.');
+          }
+          return { path, data: base64ToBytes(entry.data) };
+        });
+
+        const { gameWindow, FS } = await waitForGameFS();
+        clearUserfsFiles(FS);
+        FS.mkdirTree('/userfs');
+        for (const entry of files) {
+          const directory = entry.path.slice(0, entry.path.lastIndexOf('/'));
+          FS.mkdirTree(directory);
+          FS.writeFile(entry.path, entry.data, { encoding: 'binary' });
+        }
+        await syncFS(FS, false);
+        setSaveStatus('Save imported. Restarting the game...');
+        gameWindow.location.reload();
+      } catch (error) {
+        console.error('[Brotato save import]', error);
+        setSaveStatus(error.message || 'Unable to import save data.', true);
+      }
+    }
+
+    document.getElementById('save-export-btn').addEventListener('click', exportSaveData);
+    document.getElementById('save-import-btn').addEventListener('click', () => importInput.click());
+    importInput.addEventListener('change', () => {
+      const file = importInput.files && importInput.files[0];
+      if (file) importSaveData(file);
+      importInput.value = '';
+    });
+
+    const panel = document.getElementById('save-panel');
+    const header = document.getElementById('save-panel-header');
+    const minimize = document.getElementById('save-panel-minimize');
+    minimize.addEventListener('click', () => {
+      panel.classList.toggle('collapsed');
+      minimize.textContent = panel.classList.contains('collapsed') ? '▢' : '—';
+    });
+
+    let dragState = null;
+    header.addEventListener('pointerdown', event => {
+      if (event.target.closest('button')) return;
+      const rect = panel.getBoundingClientRect();
+      dragState = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top };
+      header.setPointerCapture(event.pointerId);
+    });
+    header.addEventListener('pointermove', event => {
+      if (!dragState) return;
+      const left = Math.min(window.innerWidth - panel.offsetWidth - 10, Math.max(10, dragState.left + event.clientX - dragState.x));
+      const top = Math.min(window.innerHeight - panel.offsetHeight - 10, Math.max(10, dragState.top + event.clientY - dragState.y));
+      panel.style.left = `${left}px`;
+      panel.style.top = `${top}px`;
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+    });
+    header.addEventListener('pointerup', () => { dragState = null; });
+    header.addEventListener('lostpointercapture', () => { dragState = null; });
+
+    gameFrame.addEventListener('load', () => setSaveStatus('Game page ready. Waiting for the engine to finish loading.'));
+  </script>
+</body>
+</html>
